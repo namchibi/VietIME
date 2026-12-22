@@ -6,13 +6,15 @@ func systemDictionaryKnows(_ word: String) -> Bool {
     SpellCheck.isEnglish(word)
 }
 
-/// Why `raw` came out as `result`, in the words of the "Thử gõ" table.
-func reasonText(_ reason: FinalizeReason, raw: String, result: String) -> String {
+/// Why the word came out as it did, in the words of the "Thử gõ" table.
+func reasonText(_ word: TypingBuffer.ReplayedWord) -> String {
+    let raw = word.raw, result = word.text
+    guard let reason = word.reason else { return "Dài quá \(TypingBuffer.maxKeys) phím, giữ nguyên" }
     switch reason {
     case .unchanged: return "Giữ nguyên"
     case .vietnamese:
         return systemDictionaryKnows(raw) ? "Trùng âm tiết tiếng Việt" : "Âm tiết tiếng Việt hợp lệ"
-    case .userEnglishWord: return "Trong danh sách từ tiếng Anh của bạn"
+    case .userEnglishWord: return "Trong danh sách từ tiếng Anh"
     case .notVietnamese: return "Không phải âm tiết tiếng Việt, giữ nguyên"
     case .collapsedByDictionary:
         return "Bỏ “\(firstDifference(raw, result))” gõ đúp vì “\(result)” có trong từ điển"
@@ -84,12 +86,14 @@ struct TypingTab: View {
                             subtitle: "pussh ra push, classs ra class. Dùng từ điển tiếng Anh của macOS") {
                     SettingsSwitch(label: "Hiểu gõ đúp kiểu Unikey", isOn: $settings.unikeyDoubleKeys)
                 }
+                .modifier(NeedsRestoreEnglish(settings: settings))
                 RowDivider()
                 SettingsRow(title: "Hiện tiếng Anh ngay khi đang gõ",
                             subtitle: "Không chờ dấu cách: gõ tới chữ h của push là thấy push, không thấy púh",
                             badge: "Thử nghiệm") {
                     SettingsSwitch(label: "Hiện tiếng Anh ngay khi đang gõ", isOn: $settings.livePreview)
                 }
+                .modifier(NeedsRestoreEnglish(settings: settings))
             }
             VStack(alignment: .leading, spacing: 6) {
                 Text("Thử gõ").font(.system(size: 13, weight: .semibold)).padding(.leading, 4)
@@ -109,6 +113,18 @@ struct TypingTab: View {
     }
 }
 
+/// Greys out an option that does nothing while "Tự trả về từ tiếng Anh" is off.
+private struct NeedsRestoreEnglish: ViewModifier {
+    @ObservedObject var settings: Settings
+
+    func body(content: Content) -> some View {
+        content
+            .disabled(!settings.restoreEnglish)
+            .opacity(settings.restoreEnglish ? 1 : 0.5)
+            .help(settings.restoreEnglish ? "" : "Cần bật “Tự trả về từ tiếng Anh”")
+    }
+}
+
 private struct TryTypingTable: View {
     let sample: String
     @ObservedObject var settings: Settings
@@ -118,7 +134,7 @@ private struct TryTypingTable: View {
     }
 
     var body: some View {
-        let englishWords = Telex.defaultEnglishWords.union(settings.userEnglishWords)
+        let config = settings.typingConfig()
         if words.isEmpty {
             Text("Gõ phím Telex thô vào ô trên để xem VietIME xử lý từng từ ra sao.")
                 .font(.system(size: 11.5))
@@ -130,22 +146,16 @@ private struct TryTypingTable: View {
                     .foregroundColor(SettingsPalette.secondary)
                     .padding(.bottom, 4)
                 ForEach(Array(words.enumerated()), id: \.offset) { _, raw in
-                    let result = Telex.finalizeWithReason(
-                        raw,
-                        englishWords: englishWords,
-                        isEnglish: systemDictionaryKnows,
-                        toneStyle: settings.toneStyle,
-                        restoreEnglish: settings.restoreEnglish,
-                        unikeyDoubleKeys: settings.unikeyDoubleKeys
-                    )
+                    let result = TypingBuffer.replay(raw, config)
+                    let why = reasons(result.words)
                     RowDivider()
                     row(
                         Text(raw).font(.mono(12.5)).foregroundColor(SettingsPalette.body),
                         Text(result.text).font(.mono(12.5, weight: .semibold)),
                         HStack(spacing: 10) {
-                            Text(reasonText(result.reason, raw: raw, result: result.text)).foregroundColor(SettingsPalette.body)
-                            if result.reason != .userEnglishWord, result.text != raw, systemDictionaryKnows(raw) {
-                                Button("Giữ tiếng Anh") { settings.addEnglishWord(raw) }
+                            Text(why).foregroundColor(SettingsPalette.body).help(why)
+                            if let word = result.words.first(where: { $0.text != $0.raw && systemDictionaryKnows($0.raw) }) {
+                                Button("Giữ tiếng Anh") { settings.addEnglishWord(word.raw) }
                                     .buttonStyle(.link)
                                     .font(.system(size: 12.5, weight: .semibold))
                             }
@@ -156,6 +166,17 @@ private struct TryTypingTable: View {
                 }
             }
         }
+    }
+
+    /// "Vieetj-Nam" is two words to VietIME; a row explains the ones that aren't
+    /// plain "Giữ nguyên", each reason once.
+    private func reasons(_ words: [TypingBuffer.ReplayedWord]) -> String {
+        var texts: [String] = []
+        for word in words where word.reason != .unchanged {
+            let text = reasonText(word)
+            if !texts.contains(text) { texts.append(text) }
+        }
+        return texts.isEmpty ? "Giữ nguyên" : texts.joined(separator: "; ")
     }
 
     private func row(_ keys: some View, _ output: some View, _ why: some View) -> some View {

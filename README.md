@@ -55,6 +55,8 @@ Xem log trực tiếp:
 log stream --predicate 'subsystem == "dev.local.vietime"'
 ```
 
+Log chỉ có số ký tự, thời gian xử lý, lỗi event tap và trạng thái Secure Input, không bao giờ có nội dung bạn gõ.
+
 ### Cấu trúc
 
 | Thư mục | Nội dung |

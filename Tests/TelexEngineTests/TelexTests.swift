@@ -227,6 +227,8 @@ func reasons(raw: String, expected: String, reason: FinalizeReason) {
 @Test(arguments: [
     "Việt", "tiếng", "người", "được", "đi", "Đà", "thuở", "khuyên", "quyết", "giờ", "gì",
     "hoà", "khoẻ", "nghiêng", "ươn", "ĂN", "Ư", "hello",
+    // a plain "oo" is typed "ooo"; the case of each "o" survives
+    "xoong", "boong", "soóc", "Xoong", "XOONG", "SOÓC", "xoOng", "xOong", "ngoèo",
 ])
 func keysSpellTheTextBack(text: String) {
     let keys = Telex.keys(for: text)
@@ -238,4 +240,50 @@ func keysSpellTheTextBack(text: String) {
     #expect(Telex.keys(for: "a b") == nil)
     #expect(Telex.keys(for: "áà") == nil)  // two tones
     #expect(Telex.keys(for: "x1") == nil)
+}
+
+/// The converter the app uses, not the test's own `telexKeys`, over real words.
+@Test func keysRoundTripRealWords() {
+    for word in vietnameseWords {
+        let keys = Telex.keys(for: word)
+        #expect(keys.map { Telex.finalize($0) } == word, "\(word) -> \(keys ?? "nil")")
+    }
+}
+
+// MARK: - Input that isn't Telex
+
+@Test(arguments: ["STRAẞE", "ẞ", "ŉA", "İstanbul", "tiếngs", "ﬁs", "日本s", "👍🏽as"])
+func nonASCIIIsLeftAlone(raw: String) {
+    let r = Telex.finalizeWithReason(raw)
+    #expect(r.text == raw)
+    #expect(r.reason == .unchanged)
+    #expect(Telex.transform(raw) == raw)
+    #expect(Telex.liveText(raw) == raw)
+    #expect(Telex.cancelledKeys(in: raw) == ([], []))
+}
+
+/// Case mapping can turn one character into several; none may crash the engine.
+@Test func noCharacterCrashesTheEngine() {
+    for value in UInt32(0)...0x1FFFF {
+        guard let scalar = Unicode.Scalar(value) else { continue }
+        let char = Character(scalar)
+        guard char.isASCII || char.isUppercase || char.isLowercase else { continue }
+        let raw = "a\(char)s"
+        _ = Telex.finalize(raw)
+        _ = Telex.liveText(raw)
+        _ = Telex.keys(for: raw)
+        _ = TypingBuffer.replay(raw, TypingBuffer.Config())
+    }
+}
+
+// MARK: - The user's list with English restore off
+
+@Test func userWordsWinEvenWithRestoreOff() {
+    let kept = Telex.finalizeWithReason("This", englishWords: ["this"], restoreEnglish: false)
+    #expect(kept.text == "This")
+    #expect(kept.reason == .userEnglishWord)
+    // The built-in words belong to the automatic restore, so they go with it.
+    #expect(Telex.finalize("of", englishWords: ["this"], restoreEnglish: false) == "ò")
+    #expect(Telex.finalize("of", englishWords: ["of"], restoreEnglish: false) == "of")
+    #expect(Telex.finalize("of", englishWords: ["this"]) == "of")
 }

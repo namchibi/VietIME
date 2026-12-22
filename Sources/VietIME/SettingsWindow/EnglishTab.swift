@@ -33,7 +33,7 @@ struct EnglishTab: View {
 
     var body: some View {
         SettingsPage(spacing: 14) {
-            Text("Những từ này luôn giữ tiếng Anh, kể cả khi trùng âm tiết tiếng Việt.")
+            Text("Những từ bạn thêm luôn giữ tiếng Anh, kể cả khi trùng âm tiết tiếng Việt.")
                 .foregroundColor(SettingsPalette.body)
                 .padding(.leading, 4)
             HStack(spacing: 8) {
@@ -92,7 +92,9 @@ struct EnglishTab: View {
                     .frame(height: 36)
                 }
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Có sẵn · \(defaults.count)")
+                    Text(settings.restoreEnglish
+                        ? "Có sẵn · \(defaults.count)"
+                        : "Có sẵn · không dùng vì đang tắt “Tự trả về từ tiếng Anh”")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(SettingsPalette.secondary)
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 6), spacing: 8) {
@@ -105,6 +107,7 @@ struct EnglishTab: View {
                                 .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(SettingsPalette.boxBorder))
                         }
                     }
+                    .opacity(settings.restoreEnglish ? 1 : 0.5)
                 }
                 .padding(.horizontal, 14)
                 .padding(.top, 10)
@@ -113,7 +116,9 @@ struct EnglishTab: View {
                 .background(SettingsPalette.boxFooter)
                 .overlay(alignment: .top) { SettingsPalette.boxBorder.frame(height: 1) }
             }
-            SettingsFootnote(text: "Không cần thêm push, merge, class…: từ không phải âm tiết tiếng Việt đã tự trả về khi bấm cách, phần gõ đúp có từ điển macOS lo. Chỉ thêm những từ trùng âm tiết Việt như trên. Bấm “Luôn giữ tiếng Anh” trong menu cũng thêm vào đây.")
+            SettingsFootnote(text: !settings.restoreEnglish
+                ? "Đang tắt “Tự trả về từ tiếng Anh” trong tab Gõ phím, nên chỉ những từ bạn thêm ở đây được giữ tiếng Anh. Bấm “Luôn giữ tiếng Anh” trong menu cũng thêm vào đây."
+                : "Không cần thêm push, merge, class…: từ không phải âm tiết tiếng Việt đã tự trả về khi bấm cách, phần gõ đúp có từ điển macOS lo. Chỉ thêm những từ trùng âm tiết Việt như trên. Bấm “Luôn giữ tiếng Anh” trong menu cũng thêm vào đây.")
         }
     }
 

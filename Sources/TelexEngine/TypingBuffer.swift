@@ -11,7 +11,7 @@ public struct Rewrite: Equatable, Sendable {
     public var deleteCount: Int
     /// What to type after them; empty when only deletion is needed.
     public var text: String
-    /// Browsers and Spotlight inline-complete what is typed ("ho" -> "ho@gmail.com"),
+    /// Browsers inline-complete what is typed ("ho" -> "ho@gmail.com"),
     /// so a plain backspace would only clear the suggestion and leave the old text
     /// behind. There the edit starts with `placeholderCharacter`, which the extra
     /// backspace then removes.
@@ -36,14 +36,25 @@ public struct Rewrite: Equatable, Sendable {
         )
     }
 
+    /// `text` after this edit. The placeholder leaves no trace: it is typed and
+    /// deleted again.
+    func applied(to text: String) -> String { text.dropLast(deleteCount) + self.text }
+
     /// Synthetic keystrokes for this edit, in order: the placeholder (when the app
     /// needs one), one Delete per removed character, then one key per new character.
     ///
     /// Never several characters in one event: Chrome, Electron apps (Zalo,
     /// Telegram, Slack, VS Code…) and others only insert the first character of
     /// such an event, so "tiêng" + "s" would end up as "tiế" instead of "tiếng".
-    public func strokes() -> [KeyStroke] {
+    ///
+    /// `clearsCompletion`: for Spotlight, which keeps its completion after any
+    /// inserted text, so the placeholder can't replace it and the first Delete is
+    /// lost ("tim" + "f" -> "tiìm"). A forward delete removes the completion
+    /// instead, and does nothing when there is none.
+    public func strokes(clearsCompletion: Bool = false) -> [KeyStroke] {
         var strokes: [KeyStroke] = []
+        let placeholder = placeholder && !clearsCompletion
+        if clearsCompletion, deleteCount > 0 { strokes.append(.forwardDelete) }
         if placeholder {
             strokes.append(.text(Self.placeholderCharacter))
         }
@@ -54,9 +65,10 @@ public struct Rewrite: Equatable, Sendable {
     }
 }
 
-/// One synthetic key press: the Delete key, or one character.
+/// One synthetic key press: Delete, forward delete, or one character.
 public enum KeyStroke: Equatable, Sendable {
     case backspace
+    case forwardDelete
     case text(String)
 }
 
@@ -80,8 +92,9 @@ public struct TypingBuffer {
         public var livePreview: Bool
         public var restoreEnglish: Bool
         public var unikeyDoubleKeys: Bool
+        /// The user's own always-English words, lowercase.
         public var englishWords: Set<String>
-        /// True in browsers and Spotlight, whose text fields inline-complete.
+        /// True in browsers, whose address bars inline-complete.
         /// Elsewhere the placeholder is risky: an app that drops it loses one
         /// more character than the rewrite meant to delete.
         public var usesPlaceholder: Bool
@@ -92,7 +105,7 @@ public struct TypingBuffer {
             livePreview: Bool = false,
             restoreEnglish: Bool = true,
             unikeyDoubleKeys: Bool = true,
-            englishWords: Set<String> = Telex.defaultEnglishWords,
+            englishWords: Set<String> = [],
             usesPlaceholder: Bool = false,
             isEnglish: @escaping (String) -> Bool = { _ in false }
         ) {
@@ -106,10 +119,26 @@ public struct TypingBuffer {
         }
 
         /// The key events for `rewrite`.
-        public func strokes(for rewrite: Rewrite) -> [KeyStroke] {
-            rewrite.strokes()
+        public func strokes(for rewrite: Rewrite, clearsCompletion: Bool = false) -> [KeyStroke] {
+            rewrite.strokes(clearsCompletion: clearsCompletion)
+        }
+
+        /// What the finished word `raw` ends up as, and why.
+        func finalize(_ raw: String) -> (text: String, reason: FinalizeReason) {
+            Telex.finalizeWithReason(
+                raw,
+                englishWords: englishWords,
+                isEnglish: isEnglish,
+                toneStyle: toneStyle,
+                restoreEnglish: restoreEnglish,
+                unikeyDoubleKeys: unikeyDoubleKeys
+            )
         }
     }
+
+    /// Whether `key` belongs to a word; every other key (space, digit,
+    /// punctuation, a non-ASCII letter…) ends the one being typed.
+    public static func isWordKey(_ key: Character) -> Bool { key.isASCII && key.isLetter }
 
     /// The raw keys typed for the current word.
     public private(set) var raw = ""
@@ -130,6 +159,10 @@ public struct TypingBuffer {
     /// in a state no keys spell ("đượ"). Only further Deletes use it, each one
     /// trying to take the shortened text over; any other key clears it.
     private var unheld: String?
+
+    /// Whether the buffer holds, or can take back, text right before the caret,
+    /// so a Delete has to remove exactly one character for it to stay right.
+    public var followsScreen: Bool { !raw.isEmpty || ignoringWord || unheld != nil }
 
     public init() {}
 
@@ -192,14 +225,7 @@ public struct TypingBuffer {
             reset()
             return nil
         }
-        let final = Telex.finalize(
-            raw,
-            englishWords: config.englishWords,
-            isEnglish: config.isEnglish,
-            toneStyle: config.toneStyle,
-            restoreEnglish: config.restoreEnglish,
-            unikeyDoubleKeys: config.unikeyDoubleKeys
-        )
+        let final = config.finalize(raw).text
         lastConverted = final != raw ? (raw, final) : nil
         let rewrite = final == shown ? nil : Rewrite.between(shown, final, placeholder: config.usesPlaceholder)
         reset()
@@ -220,7 +246,7 @@ public struct TypingBuffer {
         guard !raw.isEmpty else {
             // Delete right after the space that ended a word brings that word
             // back before the caret ("ddi", space, Delete, "f" -> "đì").
-            if let text = unheld { adopt(String(text.dropLast()), config) }
+            if let text = unheld { adopt(String(text.dropLast()), config, finished: text.last == " ") }
             return
         }
         let expected = String(shown.dropLast())
@@ -232,24 +258,33 @@ public struct TypingBuffer {
         // The shorter keys spell something else: "vieets" shows "viết", Delete
         // leaves "viế", but "vieet" is "viêt". Take over what the screen shows
         // instead of dropping the word, so "tj" typed next still makes "việt".
-        adopt(expected, config)
+        adopt(expected, config, finished: false)
     }
 
     /// Makes `text`, which is on screen right before the caret, the word being
     /// typed, when Telex keys spell it exactly. Otherwise the buffer stays empty,
     /// so the next letter starts a new word, and `text` is kept for the next Delete.
-    private mutating func adopt(_ text: String, _ config: Config) {
+    /// `finished`: a space had already ended this word, so it is complete.
+    private mutating func adopt(_ text: String, _ config: Config, finished: Bool) {
         reset()
         guard !text.isEmpty else { return }
         if let keys = Telex.keys(for: text), keys.count < Self.maxKeys {
             raw = keys
-            if display(config) == text {
+            if display(config) == text, canHold(keys, as: text, config, finished: finished) {
                 shown = text
                 return
             }
             raw = ""
         }
         unheld = text
+    }
+
+    /// Keys with a cancelled one ("xooong" for "xoong") are only safe to hold for
+    /// Vietnamese. For "google" they would be "gooogle", and `finish` could put
+    /// that extra key on screen.
+    private func canHold(_ keys: String, as text: String, _ config: Config, finished: Bool) -> Bool {
+        if Telex.cancelledKeys(in: keys).all.isEmpty { return true }
+        return Telex.isViable(keys) && (!finished || config.finalize(keys).text == text)
     }
 
     /// Forgets the word being typed (app switch, click, hotkey).
@@ -275,5 +310,54 @@ public struct TypingBuffer {
             return Telex.transform(raw, toneStyle: config.toneStyle)
         }
         return Telex.liveText(raw, toneStyle: config.toneStyle, unikeyDoubleKeys: config.unikeyDoubleKeys)
+    }
+}
+
+// MARK: - Replay
+
+extension TypingBuffer {
+    /// One word of a replayed run of keys.
+    public struct ReplayedWord: Equatable, Sendable {
+        public var raw: String
+        public var text: String
+        /// Nil when the word grew past `maxKeys` and was left as typed.
+        public var reason: FinalizeReason?
+    }
+
+    /// What typing `keys` and then ending the last word leaves on screen, and the
+    /// words in it. It runs a real buffer, so "Thử gõ" in Settings splits and
+    /// converts words exactly like the event tap ("tieengs." -> "tiếng.").
+    public static func replay(_ keys: String, _ config: Config) -> (text: String, words: [ReplayedWord]) {
+        var buffer = TypingBuffer()
+        var done = ""  // the finished part of the screen
+        var raw = ""  // the word being typed: its keys, and how it looks
+        var word = ""
+        var words: [ReplayedWord] = []
+
+        func endWord() {
+            guard !raw.isEmpty else { return }
+            let reason = buffer.ignoringWord ? nil : config.finalize(raw).reason
+            if let rewrite = buffer.finish(config) { word = rewrite.applied(to: word) }
+            words.append(ReplayedWord(raw: raw, text: word, reason: reason))
+            done += word
+            raw = ""
+            word = ""
+        }
+
+        for key in keys {
+            guard isWordKey(key) else {
+                endWord()
+                done.append(key)
+                continue
+            }
+            raw.append(key)
+            switch buffer.type(key, config) {
+            case .pass: word.append(key)
+            case .swallow: break
+            case .rewrite(let rewrite): word = rewrite.applied(to: word)
+            }
+        }
+        endWord()
+        return (done, words)
     }
 }

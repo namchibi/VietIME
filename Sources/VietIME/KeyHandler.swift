@@ -1,5 +1,4 @@
 import AppKit
-import Combine
 import CoreGraphics
 import Foundation
 import OSLog
@@ -8,6 +7,10 @@ import TelexEngine
 enum StateChangeReason { case hotkey, menu, appSwitch }
 
 /// `log stream --predicate 'subsystem == "dev.local.vietime"'` to watch it live.
+///
+/// The system log is stored on disk and other programs can read it, so nothing
+/// about what is typed may go here: no characters, key codes, buffer or words,
+/// at any level. Counts, timings and tap errors only.
 let tapLog = Logger(subsystem: "dev.local.vietime", category: "tap")
 
 /// Intercepts key presses through a CGEventTap and rewrites the current word
@@ -18,7 +21,10 @@ final class KeyHandler {
     /// Marks events we post ourselves so the tap lets them through untouched.
     private static let syntheticMarker: Int64 = 0x5649_4554  // "VIET"
     private static let backspaceKey: CGKeyCode = 51
+    private static let forwardDeleteKey: CGKeyCode = 117
     private static let spaceKey: CGKeyCode = 49
+    /// Far above a normal key (well under 1 ms), far below the tap timeout.
+    private static let slowHandlingMs = 50.0
     /// Virtual keys that carry the rewritten text; the Unicode string, not the
     /// key code, is what the app inserts. The first one the user is not holding
     /// down is used: VS Code, Chrome and other apps drop a press of a key that
@@ -38,9 +44,10 @@ final class KeyHandler {
     /// "ho@gmail.com"), so a rewrite starts with the placeholder there. Only
     /// there: apps that drop the placeholder would lose one character more
     /// than the rewrite meant to delete ("cacs" -> "ác" instead of "các").
-    /// Prefixes cover the beta/dev channels too.
+    /// Prefixes cover the beta/dev channels too. Spotlight needs something else,
+    /// see `Spotlight` and `Rewrite.strokes`.
     private static let placeholderAppPrefixes = [
-        "com.apple.Safari", "com.apple.Spotlight",
+        "com.apple.Safari",
         "com.google.Chrome", "org.chromium", "com.microsoft.edgemac",
         "com.brave.Browser", "com.vivaldi.Vivaldi", "com.operasoftware.Opera",
         "company.thebrowser.", "org.mozilla.firefox",
@@ -68,15 +75,8 @@ final class KeyHandler {
     private var loopSource: CFRunLoopSource?
     private let source = CGEventSource(stateID: .privateState)
     private var started = false
-    /// Built-in English words plus the user's own, rebuilt when the user's list changes.
-    private var englishWords = Telex.defaultEnglishWords
-    private var englishWordsSink: AnyCancellable?
 
-    private init() {
-        englishWordsSink = Settings.shared.$userEnglishWords.sink { [weak self] words in
-            self?.englishWords = Telex.defaultEnglishWords.union(words)
-        }
-    }
+    private init() {}
 
     func start() -> Bool {
         if !started {
@@ -98,10 +98,9 @@ final class KeyHandler {
             tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
             eventsOfInterest: CGEventMask(mask),
             callback: { proxy, type, event, _ in
-                let t0 = DispatchTime.now().uptimeNanoseconds
-                let r = KeyHandler.shared.handle(type, event, proxy: proxy)
-                KeyHandler.shared.diag(type, event, result: r, t0: t0)
-                return r
+                let start = DispatchTime.now().uptimeNanoseconds
+                defer { KeyHandler.logIfSlow(since: start) }
+                return KeyHandler.shared.handle(type, event, proxy: proxy)
             },
             userInfo: nil
         ) else { return false }
@@ -162,16 +161,7 @@ final class KeyHandler {
 
     /// Everything the buffer needs to know for the front app, read once per key.
     private var typingConfig: TypingBuffer.Config {
-        let settings = Settings.shared
-        return TypingBuffer.Config(
-            toneStyle: settings.toneStyle,
-            livePreview: settings.livePreview,
-            restoreEnglish: settings.restoreEnglish,
-            unikeyDoubleKeys: settings.unikeyDoubleKeys,
-            englishWords: englishWords,
-            usesPlaceholder: Self.usesPlaceholder(app: AppTracker.shared.frontApp?.bundleID),
-            isEnglish: SpellCheck.isEnglish
-        )
+        Settings.shared.typingConfig(usesPlaceholder: Self.usesPlaceholder(app: AppTracker.shared.frontApp?.bundleID))
     }
 
     private static func usesPlaceholder(app bundleID: String?) -> Bool {
@@ -230,11 +220,18 @@ final class KeyHandler {
             // asking Accessibility from inside the tap, and treating every
             // browser Delete as unknown would break fixing a typo mid-word in
             // every web text field, which is far more common.
+            let tracked = buffer.followsScreen
             buffer.backspace(config)
-            return pass
+            guard tracked, Spotlight.mayShowCompletion else { return pass }
+            // Spotlight nearly always shows a completion, and can be asked: clear
+            // it first, so this Delete removes the character the buffer dropped
+            // ("timm", Delete, "f" -> "tìm").
+            postKey(Self.forwardDeleteKey, text: nil, proxy: proxy)
+            repost(event, proxy: proxy)
+            return nil
         }
 
-        guard let char = typedCharacter(event), char.isASCII, char.isLetter else {
+        guard let char = typedCharacter(event), TypingBuffer.isWordKey(char) else {
             // Space, Return, digits, punctuation, arrows, Escape…: the word is over.
             // After a space a Delete may bring the word back (see `TypingBuffer.backspace`).
             return finishWord(before: event, config, bySpace: keyCode == Self.spaceKey, proxy: proxy)
@@ -263,23 +260,11 @@ final class KeyHandler {
         return nil
     }
 
-    // TEMP diagnostics
-    func diag(_ type: CGEventType, _ event: CGEvent, result: Unmanaged<CGEvent>?, t0: UInt64) {
-        guard type == .keyDown || type == .leftMouseDown else { return }
-        let synthetic = event.getIntegerValueField(.eventSourceUserData) == Self.syntheticMarker
-        let wait = Double(Int64(t0) - Int64(event.timestamp)) / 1e6
-        let dt = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
-        let code = event.getIntegerValueField(.keyboardEventKeycode)
-        let ch = typedCharacter(event).map { String($0) } ?? "?"
-        let pid = event.getIntegerValueField(.eventSourceUnixProcessID)
-        let rep = event.getIntegerValueField(.keyboardEventAutorepeat)
-        tapLog.notice("""
-            DIAG \(type == .keyDown ? "key" : "click", privacy: .public) code=\(code, privacy: .public) ch=[\(ch, privacy: .public)] \
-            flags=\(String(event.flags.rawValue, radix: 16), privacy: .public) rep=\(rep, privacy: .public) pid=\(pid, privacy: .public) \
-            syn=\(synthetic, privacy: .public) out=\(result == nil ? "swallow" : "pass", privacy: .public) \
-            raw=[\(self.buffer.raw, privacy: .public)] shown=[\(self.buffer.shown, privacy: .public)] \
-            app=\(AppTracker.shared.frontApp?.bundleID ?? "?", privacy: .public) wait=\(wait, format: .fixed(precision: 2), privacy: .public) dt=\(dt, format: .fixed(precision: 2), privacy: .public)
-            """)
+    /// Reports a key that took long enough to risk macOS disabling the tap.
+    private static func logIfSlow(since start: UInt64) {
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        guard ms >= slowHandlingMs else { return }
+        tapLog.notice("slow event handling: \(ms, format: .fixed(precision: 1), privacy: .public) ms")
     }
 
     private func typedCharacter(_ event: CGEvent) -> Character? {
@@ -293,18 +278,18 @@ final class KeyHandler {
     /// Turns what is on screen into the finished word: the buffer builds the
     /// edit, this turns it into key events.
     private func send(_ rewrite: Rewrite, _ config: TypingBuffer.Config, proxy: CGEventTapProxy) {
-        // Counts and the app only, never the text typed. Watch with:
-        // log stream --level debug --predicate 'subsystem == "dev.local.vietime"'
-        tapLog.notice("DIAG rewrite del=\(rewrite.deleteCount, privacy: .public) text=[\(rewrite.text, privacy: .public)] ph=\(rewrite.placeholder, privacy: .public) key=\(Self.freeTextKey(), privacy: .public) aHeld=\(CGEventSource.keyState(.hidSystemState, key: 0), privacy: .public)")
+        // Watch with: log stream --level debug --predicate 'subsystem == "dev.local.vietime"'
         tapLog.debug("""
-            rewrite in \(AppTracker.shared.frontApp?.bundleID ?? "?", privacy: .public): \
-            delete \(rewrite.deleteCount, privacy: .public), \
+            rewrite: delete \(rewrite.deleteCount, privacy: .public), \
             type \(rewrite.text.count, privacy: .public), \
             placeholder \(rewrite.placeholder, privacy: .public)
             """)
         let textKey = Self.freeTextKey()
-        for stroke in config.strokes(for: rewrite) {
+        let clearsCompletion = rewrite.deleteCount > 0 && Spotlight.mayShowCompletion
+        for stroke in config.strokes(for: rewrite, clearsCompletion: clearsCompletion) {
             switch stroke {
+            case .forwardDelete:
+                postKey(Self.forwardDeleteKey, text: nil, proxy: proxy)
             case .backspace:
                 postKey(Self.backspaceKey, text: nil, proxy: proxy)
             case .text(let text):

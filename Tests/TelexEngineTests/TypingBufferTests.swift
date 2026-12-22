@@ -34,6 +34,30 @@ import TelexEngine
     ])
 }
 
+@Test func spotlightGetsAForwardDeleteInsteadOfThePlaceholder() {
+    // The placeholder flag comes from the app under Spotlight and must not matter.
+    for placeholder in [false, true] {
+        let rewrite = Rewrite.between("tim", "tìm", placeholder: placeholder)!
+        #expect(rewrite.strokes(clearsCompletion: true) == [
+            .forwardDelete, .backspace, .backspace, .text("ì"), .text("m"),
+        ])
+    }
+    // Plain typing already replaces the completion.
+    #expect(Rewrite.between("a", "ab")!.strokes(clearsCompletion: true) == [.text("b")])
+}
+
+@Test func followsScreenOnlyWhileAWordIsBeforeTheCaret() {
+    var buffer = TypingBuffer()
+    let config = TypingBuffer.Config()
+    #expect(!buffer.followsScreen)
+    _ = buffer.type("a", config)
+    #expect(buffer.followsScreen)
+    _ = buffer.finish(config, bySpace: true)  // a Delete now takes the word back
+    #expect(buffer.followsScreen)
+    buffer.reset()
+    #expect(!buffer.followsScreen)
+}
+
 // MARK: - Key events
 
 @Test func cacsKeepsItsFirstLetter() {
@@ -333,6 +357,9 @@ private func previewMatchesFinish(_ raw: String, _ config: TypingBuffer.Config) 
     // A space, then Delete: the word before it is back and takes more marks.
     ("ddi ⌫f ", "đì "), ("cacs ⌫h ", "cách "), ("banj ⌫ ", "bạn "), ("tooi ⌫ ", "tôi "),
     ("vieet ⌫j ", "việt "),
+    // A plain "oo" comes back as "ooo", so it doesn't turn into "ô".
+    ("xooong ⌫ ", "xoong "), ("xooong ⌫s ", "xoóng "), ("sooocs ⌫j ", "soọc "), ("Booong ⌫f ", "Boòng "),
+    ("xooongs⌫gf ", "xoòng "),
     // Anything between the space and the Delete starts a new word.
     ("ddi a⌫f ", "đi f "), ("ddi  ⌫f ", "đi f "),
     // English words stay as typed when edited.
@@ -357,4 +384,40 @@ func deleteKeepsEditingTheWord(keys: String, expected: String) {
     _ = buffer.finish(config)  // not a space: an arrow, a click, Return…
     buffer.backspace(config)
     #expect(buffer.raw.isEmpty)
+}
+
+@Test func aWordFromTheListSurvivesSpaceDeleteSpace() {
+    // "boo" could be held as "booo"; with doubles off, finishing that would add an "o".
+    for word in ["boo", "google", "book"] {
+        for unikey in [false, true] {
+            for restore in [false, true] {
+                let config = TypingBuffer.Config(restoreEnglish: restore, unikeyDoubleKeys: unikey, englishWords: [word])
+                #expect(screenAfterTyping(word + " ⌫ ", config) == word + " ", "unikey \(unikey), restore \(restore)")
+            }
+        }
+    }
+}
+
+// MARK: - Replay ("Thử gõ")
+
+@Test(arguments: [
+    ("tieengs.", "tiếng."), ("hoaf!", "hoà!"), ("Vieetj-Nam", "Việt-Nam"), ("tuwj-ddoongj", "tự-động"),
+    ("(vieejt)", "(việt)"), ("as1as", "á1á"), ("STRAẞE", "STRAẞE"), ("class,tieengs", "class,tiếng"),
+    ("internationalization", "internationalization"), ("...", "..."), ("", ""),
+])
+func replayMatchesTheRealBuffer(keys: String, expected: String) {
+    for livePreview in [false, true] {
+        for placeholder in [false, true] {
+            let config = TypingBuffer.Config(livePreview: livePreview, usesPlaceholder: placeholder)
+            #expect(TypingBuffer.replay(keys, config).text == expected)
+            #expect(screenAfterTyping(keys + " ", config) == expected + " ")
+        }
+    }
+}
+
+@Test func replayExplainsEachWord() {
+    let words = TypingBuffer.replay("Vieetj-Nam,internationalization", TypingBuffer.Config()).words
+    #expect(words.map(\.raw) == ["Vieetj", "Nam", "internationalization"])
+    #expect(words.map(\.text) == ["Việt", "Nam", "internationalization"])
+    #expect(words.map(\.reason) == [.vietnamese, .unchanged, nil])
 }

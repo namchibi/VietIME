@@ -70,7 +70,14 @@ final class Settings: ObservableObject {
     @Published var livePreview: Bool { didSet { defaults.set(livePreview, forKey: "LivePreview") } }
 
     // Từ tiếng Anh (the key predates the settings window: `defaults write dev.local.vietime EnglishWords -array this has`)
-    @Published var userEnglishWords: [String] { didSet { defaults.set(userEnglishWords, forKey: "EnglishWords") } }
+    @Published var userEnglishWords: [String] {
+        didSet {
+            defaults.set(userEnglishWords, forKey: "EnglishWords")
+            englishWordSet = Set(userEnglishWords)
+        }
+    }
+    /// `userEnglishWords` as a set: the tap looks words up in it on every key.
+    private var englishWordSet: Set<String> = []
 
     // Ứng dụng
     @Published var perAppMemory: Bool { didSet { defaults.set(perAppMemory, forKey: "PerAppMemory") } }
@@ -88,6 +95,19 @@ final class Settings: ObservableObject {
         didSet { defaults.set(appNames, forKey: "AppNames") }
     }
     func mode(for bundleID: String) -> AppMode { appModes[bundleID] ?? .auto }
+
+    /// How words are typed, for the event tap and for "Thử gõ" alike.
+    func typingConfig(usesPlaceholder: Bool = false) -> TypingBuffer.Config {
+        TypingBuffer.Config(
+            toneStyle: toneStyle,
+            livePreview: livePreview,
+            restoreEnglish: restoreEnglish,
+            unikeyDoubleKeys: unikeyDoubleKeys,
+            englishWords: englishWordSet,
+            usesPlaceholder: usesPlaceholder,
+            isEnglish: SpellCheck.isEnglish
+        )
+    }
 
     /// Takes the app out of the Settings list.
     func removeApp(_ bundleID: String) {
@@ -113,7 +133,9 @@ final class Settings: ObservableObject {
         restoreEnglish = d.object(forKey: "RestoreEnglish") as? Bool ?? true
         unikeyDoubleKeys = d.object(forKey: "UnikeyDoubleKeys") as? Bool ?? true
         livePreview = d.object(forKey: "LivePreview") as? Bool ?? false
-        userEnglishWords = d.stringArray(forKey: "EnglishWords") ?? []
+        let words = d.stringArray(forKey: "EnglishWords") ?? []
+        userEnglishWords = words
+        englishWordSet = Set(words)  // didSet doesn't run inside init
         perAppMemory = d.object(forKey: "PerAppMemory") as? Bool ?? true
         appModes = (d.dictionary(forKey: "AppModes") as? [String: String] ?? [:]).compactMapValues(AppMode.init)
         appMemory = d.dictionary(forKey: "AppMemory") as? [String: Bool] ?? [:]

@@ -2,7 +2,7 @@
 public enum FinalizeReason: Equatable, Sendable {
     case unchanged  // text == raw, nothing to do
     case vietnamese  // valid Vietnamese syllable, converted
-    case userEnglishWord  // raw is in englishWords, kept
+    case userEnglishWord  // raw is in englishWords or defaultEnglishWords, kept
     case notVietnamese  // not a valid syllable, raw kept
     case collapsedByDictionary  // doubled modifier dropped because the result is a dictionary word (pussh -> push)
     case collapsedByImpossibleDouble  // dropped because English never doubles that key (wwork, boook)
@@ -39,6 +39,7 @@ public enum Telex {
     /// English words Telex would otherwise change: ones that also spell a valid
     /// Vietnamese syllable ("of" -> "ò") and are far more likely to be meant as
     /// English, and "www", whose second "w" looks like it cancels the first.
+    /// Part of the automatic English restore: with that off they convert too.
     public static let defaultEnglishWords: Set<String> = ["of", "if", "or", "is", "us", "www"]
 
     private struct Letter {
@@ -60,9 +61,15 @@ public enum Telex {
         }
     }
 
+    /// Telex keys are ASCII. Anything else ("STRAẞE") is not a Telex word and is
+    /// returned as it is: changing the case of such a character can even give two
+    /// ("ẞ" -> "SS"), which no `Letter` can hold.
+    private static func isTelexInput(_ raw: String) -> Bool { raw.utf8.allSatisfy { $0 < 0x80 } }
+
     /// Converts the raw keys typed so far for a single word into its Vietnamese form.
     public static func transform(_ raw: String, toneStyle: ToneStyle = .modern) -> String {
-        render(compose(raw), toneStyle: toneStyle)
+        guard isTelexInput(raw) else { return raw }
+        return render(compose(raw), toneStyle: toneStyle)
     }
 
     /// Text to show while the word is still being typed. It is `transform(raw)`
@@ -73,6 +80,7 @@ public enum Telex {
     /// they stop being Vietnamese, matching what `finalize` will do with the
     /// same `unikeyDoubleKeys`.
     public static func liveText(_ raw: String, toneStyle: ToneStyle = .modern, unikeyDoubleKeys: Bool = true) -> String {
+        guard isTelexInput(raw) else { return raw }
         let word = compose(raw)
         if Spelling.isViablePrefix(word.letters.map(\.char)) { return render(word, toneStyle: toneStyle) }
         if unikeyDoubleKeys, word.plainlyUndone { return collapse(raw, word) }
@@ -83,6 +91,7 @@ public enum Telex {
     /// ("pussh" -> [3]), and among them the ones English never spells
     /// ("wwork" -> [1]); both sorted.
     public static func cancelledKeys(in raw: String) -> (all: [Int], impossible: [Int]) {
+        guard isTelexInput(raw) else { return ([], []) }
         let word = compose(raw)
         return (word.undone.sorted(), word.plainUndone.sorted())
     }
@@ -95,9 +104,13 @@ public enum Telex {
     /// double "s", but "pussh" (Unikey habit) means "push" with the tone
     /// cancelled. `isEnglish` (a dictionary) decides; without a verdict the raw
     /// keys win, unless the word has a cancel English never spells ("wwork").
+    ///
+    /// `englishWords` are the user's own always-English words (lowercase). They
+    /// win even with `restoreEnglish` off, since the user asked for each of them;
+    /// `defaultEnglishWords` only count while it is on.
     public static func finalize(
         _ raw: String,
-        englishWords: Set<String> = defaultEnglishWords,
+        englishWords: Set<String> = [],
         isEnglish: (String) -> Bool = { _ in false },
         toneStyle: ToneStyle = .modern,
         restoreEnglish: Bool = true,
@@ -112,24 +125,28 @@ public enum Telex {
     /// `finalize`, plus why the word ended up as it did.
     public static func finalizeWithReason(
         _ raw: String,
-        englishWords: Set<String> = defaultEnglishWords,
+        englishWords: Set<String> = [],
         isEnglish: (String) -> Bool = { _ in false },
         toneStyle: ToneStyle = .modern,
         restoreEnglish: Bool = true,
         unikeyDoubleKeys: Bool = true
     ) -> (text: String, reason: FinalizeReason) {
+        guard isTelexInput(raw) else { return (raw, .unchanged) }
         let word = compose(raw)
         let text = render(word, toneStyle: toneStyle)
         if text == raw { return (raw, .unchanged) }
-        if !restoreEnglish { return (text, .restoreDisabled) }
         if englishWords.contains(raw.lowercased()) { return (raw, .userEnglishWord) }
+        if !restoreEnglish { return (text, .restoreDisabled) }
+        if defaultEnglishWords.contains(raw.lowercased()) { return (raw, .userEnglishWord) }
         let chars = word.letters.map(\.char)
         // Words without a vowel ("đ", "w" typed as "ww") are deliberate, keep them.
         guard chars.contains(where: isVowel) else { return (text, .vietnamese) }
         if Spelling.isValid(chars, tone: word.tone) { return (text, .vietnamese) }
 
         guard unikeyDoubleKeys, !word.undone.isEmpty else { return (raw, .notVietnamese) }
-        func known(_ w: String) -> Bool { englishWords.contains(w.lowercased()) || isEnglish(w) }
+        func known(_ w: String) -> Bool {
+            englishWords.contains(w.lowercased()) || defaultEnglishWords.contains(w.lowercased()) || isEnglish(w)
+        }
         if known(raw) { return (raw, .keptByDictionary) }
         let collapsed = collapse(raw, word)
         if known(collapsed) { return (collapsed, .collapsedByDictionary) }
@@ -138,21 +155,32 @@ public enum Telex {
     }
 
     /// Telex keys that spell `text` ("Việt" -> "Vieetj"): each marked letter as
-    /// its key pair, the tone key last. Nil when `text` holds something other
+    /// its key pair, a plain "oo" as "ooo" ("xoong" -> "xooong", since "oo" is
+    /// "ô"), the tone key last. Nil when `text` holds something other
     /// than letters or more than one tone mark. The caller still has to check
     /// that the keys give `text` back: not every string is a syllable.
     public static func keys(for text: String) -> String? {
         var keys = ""
         var tone = 0
+        var previous: Character?  // the letter before, lowercase and without its tone
         for char in text {
             let upper = char.isUppercase
-            var lower = Character(char.lowercased())
+            let lowercased = char.lowercased()
+            guard lowercased.count == 1 else { return nil }
+            var lower = Character(lowercased)
             if let (base, t) = untoned[lower] {
                 if t != 0 {
                     guard tone == 0 else { return nil }
                     tone = t
                 }
                 lower = base
+            }
+            defer { previous = lower }
+            if lower == "o", previous == "o" {
+                // The first of the two keys makes "ô", the second undoes it and
+                // becomes this letter, so it is the one that carries the case.
+                keys += upper ? "OO" : "oo"
+                continue
             }
             let spelled: String
             switch lower {
@@ -176,6 +204,11 @@ public enum Telex {
         return keys
     }
 
+    /// Whether the word `raw` spells can still become a Vietnamese syllable.
+    static func isViable(_ raw: String) -> Bool {
+        isTelexInput(raw) && Spelling.isViablePrefix(compose(raw).letters.map(\.char))
+    }
+
     /// Toned vowel -> (vowel without tone, tone index).
     private static let untoned: [Character: (Character, Int)] = {
         var map: [Character: (Character, Int)] = [:]
@@ -190,6 +223,7 @@ public enum Telex {
         String(raw.enumerated().filter { !word.undone.contains($0.offset) }.map(\.element))
     }
 
+    /// `raw` must be ASCII (see `isTelexInput`).
     private static func compose(_ raw: String) -> Word {
         var word = Word()
         // The key just consumed as a modifier; pressing it again right away
